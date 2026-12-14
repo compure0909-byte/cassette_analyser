@@ -273,6 +273,35 @@
     #waveCanvas { height: 156px; }
     #eqCanvas { height: 132px; }
     #driftCanvas { height: 136px; }
+    #tone3kCanvas { height: 130px; }
+
+    .tone3k-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 8px;
+    }
+
+    .tone3k-readout {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      font-family: var(--font-mono);
+    }
+
+    .tone3k-hz {
+      font-size: 24px;
+      font-weight: 800;
+      color: var(--cyan);
+    }
+
+    .tone3k-pct {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--amber);
+    }
 
     .legend-row {
       display: flex;
@@ -497,6 +526,8 @@
               <option value="392.00">G4 (솔 · 392.0Hz)</option>
               <option value="440.00" selected>A4 (라 · 440.0Hz)</option>
               <option value="523.25">C5 (높은 도 · 523.3Hz)</option>
+              <option value="3000.00">3kHz 테스트 톤 (3000Hz)</option>
+              <option value="3150.00">3.15kHz DIN 톤 (3150Hz)</option>
             </select>
           </div>
           <div class="slider-item">
@@ -564,6 +595,32 @@
           <span class="badge">±50 cents</span>
         </div>
         <div class="canvas-wrap"><canvas id="driftCanvas"></canvas></div>
+      </section>
+
+      <!-- 3kHz Test Tone Gauge -->
+      <section class="panel span-2">
+        <div class="panel-head">
+          <div class="panel-title"><span class="led on" id="tone3kLed"></span> 3kHz 테스트 테이프 체크 게이지 (속도 · 주파수 정밀)</div>
+          <div class="mode-pills" style="padding:2px;">
+            <button class="mode-pill active" id="btnRef3000" type="button" style="padding:4px 8px;font-size:11px;">3000 Hz</button>
+            <button class="mode-pill" id="btnRef3150" type="button" style="padding:4px 8px;font-size:11px;">3150 Hz</button>
+          </div>
+        </div>
+        <div class="vfd-box">
+          <div class="tone3k-bar">
+            <div class="tone3k-readout">
+              <span class="tone3k-hz" id="disp3kHz">----.- Hz</span>
+              <span class="tone3k-pct" id="disp3kPct">0.00%</span>
+            </div>
+            <span class="badge" id="badge3kStatus">3kHz 신호 대기</span>
+          </div>
+          <div class="canvas-wrap"><canvas id="tone3kCanvas"></canvas></div>
+          <div class="legend-row" style="margin-top:4px;">
+            <span class="legend-item"><span class="swatch" style="background:#4ade80;"></span>정상 속도 (±0.5% · ±15Hz 이내)</span>
+            <span class="legend-item"><span class="swatch" style="background:#ffb020;"></span>미세 오차 (±2.0% 이내)</span>
+            <span class="legend-item"><span class="swatch" style="background:#ff5c6c;"></span>속도 조정 필요 (±2.0% 초과)</span>
+          </div>
+        </div>
       </section>
 
       <section class="panel span-2">
@@ -661,7 +718,11 @@
       const statWrms = $("statWrms"), statPeak = $("statPeak"), statSpeed = $("statSpeed"), statModHz = $("statModHz"), diagText = $("diagText");
       const historyList = $("historyList");
 
-      const meterCanvas = $("meterCanvas"), waveCanvas = $("waveCanvas"), eqCanvas = $("eqCanvas"), driftCanvas = $("driftCanvas");
+      const meterCanvas = $("meterCanvas"), waveCanvas = $("waveCanvas"), eqCanvas = $("eqCanvas"), driftCanvas = $("driftCanvas"), tone3kCanvas = $("tone3kCanvas");
+      const btnRef3000 = $("btnRef3000"), btnRef3150 = $("btnRef3150");
+      const disp3kHz = $("disp3kHz"), disp3kPct = $("disp3kPct"), badge3kStatus = $("badge3kStatus");
+      let target3kRef = 3000;
+      let last3kFreq = null;
 
       function setupCanvas(canvas) {
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -789,7 +850,7 @@
         }
 
         const threshold = 0.16;
-        const minTau = Math.max(2, Math.floor(sampleRate / 1200));
+        const minTau = Math.max(2, Math.floor(sampleRate / 3800));
         const maxTau = Math.min(half - 2, Math.floor(sampleRate / 65));
         let tauEstimate = -1;
         for (let tau = minTau; tau < maxTau; tau++) {
@@ -810,7 +871,130 @@
           if (Math.abs(denom) > 1e-6) betterTau = tauEstimate + (s2 - s0) / denom;
         }
         const freq = sampleRate / betterTau;
-        return (freq >= 65 && freq <= 1200) ? freq : null;
+        return (freq >= 65 && freq <= 3800) ? freq : null;
+      }
+
+      // High-precision 3kHz band frequency counter (2nd-order bandpass + interpolated zero crossings)
+      function detect3kToneFreq(buf, sampleRate) {
+        const N = buf.length;
+        const f0 = 3075, Q = 2.5;
+        const w0 = 2 * Math.PI * f0 / sampleRate;
+        const alpha = Math.sin(w0) / (2 * Q);
+        const b0 = alpha, b1 = 0, b2 = -alpha;
+        const a0 = 1 + alpha, a1 = -2 * Math.cos(w0), a2 = 1 - alpha;
+        const nb0 = b0 / a0, nb1 = b1 / a0, nb2 = b2 / a0, na1 = a1 / a0, na2 = a2 / a0;
+
+        const filt = new Float32Array(N);
+        let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+        let energy = 0;
+        for (let i = 0; i < N; i++) {
+          const x = buf[i];
+          const y = nb0 * x + nb1 * x1 + nb2 * x2 - na1 * y1 - na2 * y2;
+          x2 = x1; x1 = x; y2 = y1; y1 = y;
+          filt[i] = y;
+          if (i > 128) energy += y * y;
+        }
+        const rms = Math.sqrt(energy / (N - 128));
+        if (rms < 0.004) return null;
+
+        let firstCross = -1, lastCross = -1, crossings = 0;
+        for (let i = 129; i < N; i++) {
+          if (filt[i - 1] < 0 && filt[i] >= 0) {
+            const frac = -filt[i - 1] / (filt[i] - filt[i - 1]);
+            const pos = (i - 1) + frac;
+            if (firstCross < 0) firstCross = pos;
+            lastCross = pos;
+            crossings++;
+          }
+        }
+        if (crossings < 20 || lastCross <= firstCross) return null;
+        const freq = ((crossings - 1) * sampleRate) / (lastCross - firstCross);
+        return (freq >= 2500 && freq <= 3650) ? freq : null;
+      }
+
+      function draw3kGauge(freq) {
+        const { ctx, w, h } = setupCanvas(tone3kCanvas);
+        ctx.clearRect(0, 0, w, h);
+
+        const cx = w / 2;
+        const cy = h + 16;
+        const r = Math.min(w * 0.42, h * 1.05);
+        const span = 0.98;
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, -Math.PI / 2 - span, -Math.PI / 2 + span);
+        ctx.strokeStyle = "#2b313c";
+        ctx.lineWidth = 10;
+        ctx.stroke();
+
+        const wSpan = span * (2 / 5);
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, -Math.PI / 2 - wSpan, -Math.PI / 2 + wSpan);
+        ctx.strokeStyle = "rgba(255, 176, 32, 0.45)";
+        ctx.lineWidth = 10;
+        ctx.stroke();
+
+        const gSpan = span * (0.5 / 5);
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, -Math.PI / 2 - gSpan, -Math.PI / 2 + gSpan);
+        ctx.strokeStyle = "rgba(74, 222, 128, 0.75)";
+        ctx.lineWidth = 10;
+        ctx.stroke();
+
+        for (let p = -5; p <= 5; p += 1) {
+          const ang = -Math.PI / 2 + (p / 5) * span;
+          const inner = r - (p % 5 === 0 || p === 0 ? 15 : 9);
+          ctx.beginPath();
+          ctx.moveTo(cx + Math.cos(ang) * inner, cy + Math.sin(ang) * inner);
+          ctx.lineTo(cx + Math.cos(ang) * (r + 5), cy + Math.sin(ang) * (r + 5));
+          ctx.strokeStyle = p === 0 ? "#4ade80" : "#6c7689";
+          ctx.lineWidth = p === 0 ? 2.5 : 1.2;
+          ctx.stroke();
+
+          if (p === -5 || p === -2 || p === 0 || p === 2 || p === 5) {
+            ctx.fillStyle = "#9aa3b2";
+            ctx.font = "10px monospace";
+            ctx.textAlign = "center";
+            const label = p === 0 ? `${target3kRef}` : `${p > 0 ? "+" : ""}${p}%`;
+            ctx.fillText(label, cx + Math.cos(ang) * (r - 25), cy + Math.sin(ang) * (r - 25) + 3);
+          }
+        }
+
+        if (!freq) {
+          disp3kHz.textContent = "----.- Hz";
+          disp3kPct.textContent = "0.00%";
+          badge3kStatus.textContent = "3kHz 신호 대기";
+          badge3kStatus.className = "badge";
+          return;
+        }
+
+        const pct = ((freq - target3kRef) / target3kRef) * 100;
+        const clamped = Math.max(-5, Math.min(5, pct));
+        const nAng = -Math.PI / 2 + (clamped / 5) * span;
+        const col = Math.abs(pct) <= 0.5 ? "#4ade80" : Math.abs(pct) <= 2.0 ? "#ffb020" : "#ff5c6c";
+
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(cx + Math.cos(nAng) * (r - 6), cy + Math.sin(nAng) * (r - 6));
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 2.8;
+        ctx.lineCap = "round";
+        ctx.stroke();
+
+        disp3kHz.textContent = freq.toFixed(1) + " Hz";
+        disp3kPct.textContent = (pct >= 0 ? "+" : "") + pct.toFixed(2) + "%";
+        disp3kPct.style.color = col;
+
+        if (Math.abs(pct) <= 0.5) {
+          badge3kStatus.textContent = "정상 속도";
+          badge3kStatus.className = "badge ok";
+        } else if (pct > 0.5) {
+          badge3kStatus.textContent = `빠름 (+${(freq - target3kRef).toFixed(1)}Hz)`;
+          badge3kStatus.className = Math.abs(pct) <= 2 ? "badge warn" : "badge bad";
+        } else {
+          badge3kStatus.textContent = `느림 (${(freq - target3kRef).toFixed(1)}Hz)`;
+          badge3kStatus.className = Math.abs(pct) <= 2 ? "badge warn" : "badge bad";
+        }
       }
 
       function computeStatsFromSamples(samples, refInfo, label) {
@@ -1006,7 +1190,9 @@
           if (isPlaying && analyserNode && audioCtx) {
             simTime += dt;
             analyserNode.getFloatTimeDomainData(timeDomainBuf);
-            const freq = detectPitchYIN(timeDomainBuf, audioCtx.sampleRate);
+            const t3k = detect3kToneFreq(timeDomainBuf, audioCtx.sampleRate);
+            last3kFreq = t3k;
+            const freq = t3k || detectPitchYIN(timeDomainBuf, audioCtx.sampleRate);
             if (freq) {
               const info = lockedRef || freqToNoteInfo(freq);
               const cents = 1200 * Math.log2(freq / info.refFreq);
@@ -1029,6 +1215,7 @@
           drawWaveScope(lastDetected.refFreq, lastDetected.freq, simTime);
           drawEqualizer(lastDetected.freq, isPlaying);
           drawDriftTimeline(-1);
+          draw3kGauge(isPlaying ? last3kFreq : null);
         } else if (mode === "sim") {
           const refFreq = parseFloat(selRefNote.value);
           const wowPct = parseFloat(rngWow.value), flutPct = parseFloat(rngFlutter.value);
@@ -1046,6 +1233,7 @@
             modHz: wowPct >= flutPct ? 1.6 : 7.5
           });
           drawMeter(cents); drawWaveScope(refFreq, actualFreq, simTime); drawEqualizer(actualFreq, isPlaying); drawDriftTimeline(-1);
+          draw3kGauge(isPlaying && refFreq >= 2500 ? actualFreq : null);
         } else {
           let curRef = fileSummary ? fileSummary.refFreq : 440, curActual = fileSummary ? fileSummary.meanFreq : 440;
           let curCents = fileSummary ? fileSummary.meanCents : 0, curNote = fileSummary ? fileSummary.noteName : "--", prog = -1;
@@ -1058,6 +1246,7 @@
             updateReadout(curActual, curNote, curRef, curCents);
           }
           drawMeter(curCents); drawWaveScope(curRef, curActual, simTime); drawEqualizer(curActual, isPlaying || !!fileSummary); drawDriftTimeline(prog);
+          draw3kGauge(curActual >= 2500 ? curActual : null);
         }
 
         requestAnimationFrame(tick);
@@ -1189,6 +1378,17 @@
         }));
       }
       $("btnClearHistory").addEventListener("click", () => { localStorage.removeItem(HISTORY_KEY); renderHistory(); });
+
+      btnRef3000.addEventListener("click", () => {
+        target3kRef = 3000;
+        btnRef3000.classList.add("active");
+        btnRef3150.classList.remove("active");
+      });
+      btnRef3150.addEventListener("click", () => {
+        target3kRef = 3150;
+        btnRef3150.classList.add("active");
+        btnRef3000.classList.remove("active");
+      });
 
       renderHistory();
       requestAnimationFrame(tick);
